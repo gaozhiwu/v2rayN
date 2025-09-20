@@ -552,7 +552,7 @@ public partial class CoreConfigV2rayService
         return 0;
     }
 
-    private async Task<int> GenOutboundsList(List<ProfileItem> nodes, V2rayConfig v2rayConfig)
+    private async Task<int> GenOutboundsListWithChain(List<ProfileItem> nodes, V2rayConfig v2rayConfig, string baseTagName = Global.ProxyTag)
     {
         try
         {
@@ -577,6 +577,34 @@ public partial class CoreConfigV2rayService
             {
                 index++;
 
+                if (node.ConfigType is EConfigType.PolicyGroup or EConfigType.ProxyChain)
+                {
+                    ProfileGroupItemManager.Instance.TryGet(node.IndexId, out var profileGroupItem);
+                    if (profileGroupItem == null || profileGroupItem.ChildItems.IsNullOrEmpty())
+                    {
+                        continue;
+                    }
+                    var childProfiles = (await Task.WhenAll(
+                            Utils.String2List(profileGroupItem.ChildItems)
+                            .Where(p => !p.IsNullOrEmpty())
+                            .Select(AppManager.Instance.GetProfileItem)
+                        )).Where(p => p != null).ToList();
+                    if (childProfiles.Count <= 0)
+                    {
+                        continue;
+                    }
+                    var childBaseTagName = $"{baseTagName}-{index}";
+                    var ret = node.ConfigType switch
+                    {
+                        EConfigType.PolicyGroup =>
+                            await GenOutboundsListWithChain(childProfiles, v2rayConfig, childBaseTagName),
+                        EConfigType.ProxyChain =>
+                            await GenChainOutboundsList(childProfiles, v2rayConfig, childBaseTagName),
+                        _ => throw new NotImplementedException()
+                    };
+                    continue;
+                }
+
                 // Handle proxy chain
                 string? prevTag = null;
                 var currentOutbound = JsonUtils.Deserialize<Outbounds4Ray>(txtOutbound);
@@ -590,7 +618,7 @@ public partial class CoreConfigV2rayService
 
                 // current proxy
                 await GenOutbound(node, currentOutbound);
-                currentOutbound.tag = $"{Global.ProxyTag}-{index}";
+                currentOutbound.tag = $"{baseTagName}-{index}";
 
                 if (!node.Subid.IsNullOrEmpty())
                 {
@@ -606,7 +634,7 @@ public partial class CoreConfigV2rayService
                         {
                             var prevOutbound = JsonUtils.Deserialize<Outbounds4Ray>(txtOutbound);
                             await GenOutbound(prevNode, prevOutbound);
-                            prevTag = $"prev-{Global.ProxyTag}-{++prevIndex}";
+                            prevTag = $"prev-{baseTagName}-{++prevIndex}";
                             prevOutbound.tag = prevTag;
                             prevOutbounds.Add(prevOutbound);
                         }
@@ -691,5 +719,79 @@ public partial class CoreConfigV2rayService
             Logging.SaveLog(_tag, ex);
         }
         return null;
+    }
+
+    private async Task<int> GenOutboundsList(List<ProfileItem> nodes, V2rayConfig v2rayConfig, string baseTagName = Global.ProxyTag)
+    {
+        var resultOutbounds = new List<Outbounds4Ray>();
+        for (var i = 0; i < nodes.Count; i++)
+        {
+            var node = nodes[i];
+            var txtOutbound = EmbedUtils.GetEmbedText(Global.V2raySampleOutbound);
+            if (txtOutbound.IsNullOrEmpty())
+            {
+                break;
+            }
+            var outbound = JsonUtils.Deserialize<Outbounds4Ray>(txtOutbound);
+            var result = await GenOutbound(node, outbound);
+            if (result != 0)
+            {
+                break;
+            }
+            outbound.tag = baseTagName + (i + 1).ToString();
+            resultOutbounds.Add(outbound);
+        }
+        v2rayConfig.outbounds ??= new();
+        resultOutbounds.AddRange(v2rayConfig.outbounds);
+        v2rayConfig.outbounds = resultOutbounds;
+        return await Task.FromResult(0);
+    }
+
+    private async Task<int> GenChainOutboundsList(List<ProfileItem> nodes, V2rayConfig v2RayConfig, string baseTagName = Global.ProxyTag)
+    {
+        // Based on actual network flow instead of data packets
+        var nodesReverse = nodes.AsEnumerable().Reverse().ToList();
+        var resultOutbounds = new List<Outbounds4Ray>();
+        for (var i = 0; i < nodesReverse.Count; i++)
+        {
+            var node = nodesReverse[i];
+            var txtOutbound = EmbedUtils.GetEmbedText(Global.V2raySampleOutbound);
+            if (txtOutbound.IsNullOrEmpty())
+            {
+                break;
+            }
+            var outbound = JsonUtils.Deserialize<Outbounds4Ray>(txtOutbound);
+            var result = await GenOutbound(node, outbound);
+
+            if (result != 0)
+            {
+                break;
+            }
+
+            if (i == 0)
+            {
+                outbound.tag = baseTagName;
+            }
+            else
+            {
+                // avoid v2ray observe
+                outbound.tag = "chain-" + baseTagName + i.ToString();
+            }
+
+            if (i != nodesReverse.Count - 1)
+            {
+                outbound.streamSettings.sockopt = new()
+                {
+                    dialerProxy = "chain-" + baseTagName + (i + 1).ToString()
+                };
+            }
+
+            resultOutbounds.Add(outbound);
+        }
+        v2RayConfig.outbounds ??= new();
+        resultOutbounds.AddRange(v2RayConfig.outbounds);
+        v2RayConfig.outbounds = resultOutbounds;
+
+        return await Task.FromResult(0);
     }
 }
