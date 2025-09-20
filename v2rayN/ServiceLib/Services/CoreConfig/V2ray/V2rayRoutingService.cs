@@ -125,8 +125,10 @@ public partial class CoreConfigV2rayService
         }
 
         var node = await AppManager.Instance.GetProfileItemViaRemarks(outboundTag);
+
         if (node == null
-            || !Global.XraySupportConfigType.Contains(node.ConfigType))
+            || (!Global.XraySupportConfigType.Contains(node.ConfigType)
+            && node.ConfigType is not (EConfigType.PolicyGroup or EConfigType.ProxyChain)))
         {
             return Global.ProxyTag;
         }
@@ -135,6 +137,42 @@ public partial class CoreConfigV2rayService
         if (v2rayConfig.outbounds.Any(p => p.tag == tag))
         {
             return tag;
+        }
+
+        if (node.ConfigType is EConfigType.PolicyGroup or EConfigType.ProxyChain)
+        {
+            ProfileGroupItemManager.Instance.TryGet(node.IndexId, out var profileGroupItem);
+            if (profileGroupItem == null || profileGroupItem.ChildItems.IsNullOrEmpty())
+            {
+                return Global.ProxyTag;
+            }
+            var childProfiles = (await Task.WhenAll(
+                    Utils.String2List(profileGroupItem.ChildItems)
+                    .Where(p => !p.IsNullOrEmpty())
+                    .Select(AppManager.Instance.GetProfileItem)
+                )).Where(p => p != null).ToList();
+            if (childProfiles.Count <= 0)
+            {
+                return Global.ProxyTag;
+            }
+            var childBaseTagName = $"{Global.ProxyTag}-{node.IndexId}";
+            var ret = node.ConfigType switch
+            {
+                EConfigType.PolicyGroup =>
+                    await GenOutboundsListWithChain(childProfiles, v2rayConfig, childBaseTagName),
+                EConfigType.ProxyChain =>
+                    await GenChainOutboundsList(childProfiles, v2rayConfig, childBaseTagName),
+                _ => throw new NotImplementedException()
+            };
+            if (node.ConfigType == EConfigType.PolicyGroup)
+            {
+                await GenBalancer(v2rayConfig, profileGroupItem.MultipleLoad, childBaseTagName);
+            }
+            if (ret == 0)
+            {
+                return childBaseTagName;
+            }
+            return Global.ProxyTag;
         }
 
         var txtOutbound = EmbedUtils.GetEmbedText(Global.V2raySampleOutbound);
